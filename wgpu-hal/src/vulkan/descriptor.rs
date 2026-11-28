@@ -4,6 +4,11 @@ use ash::vk;
 use hashbrown::{HashMap, HashSet};
 
 const POOL_MIN_SETS: u32 = 64;
+/// Every descriptor an update-after-bind pool can hold counts against
+/// `maxUpdateAfterBindDescriptorsInAllPools` (1048576 on Intel's Windows driver) as soon as
+/// the pool exists, and one set of a binding array layout may hold tens of thousands, so these
+/// pools start from a single set and grow by doubling.
+const UPDATE_AFTER_BIND_POOL_MIN_SETS: u32 = 1;
 const POOL_MAX_SETS: u32 = 512;
 
 /// The dynamic counts are tracked separately since dynamic textures/buffers
@@ -52,6 +57,46 @@ struct BucketKey {
     update_after_bind: bool,
 }
 
+impl BucketKey {
+    fn min_pool_sets(&self) -> u32 {
+        if self.update_after_bind {
+            UPDATE_AFTER_BIND_POOL_MIN_SETS
+        } else {
+            POOL_MIN_SETS
+        }
+    }
+
+    fn update_after_bind_descriptors(&self, sets: u32) -> u32 {
+        if self.update_after_bind {
+            self.counts.total() * sets
+        } else {
+            0
+        }
+    }
+}
+
+/// Descriptors held by all update-after-bind pools, which together may not exceed
+/// `maxUpdateAfterBindDescriptorsInAllPools`.
+struct UpdateAfterBindPoolBudget {
+    max_descriptors_in_all_pools: u32,
+    descriptors_in_all_pools: u32,
+}
+
+impl UpdateAfterBindPoolBudget {
+    fn sets_that_fit(&self, key: &BucketKey) -> u32 {
+        if !key.update_after_bind {
+            return u32::MAX;
+        }
+        let remaining = self.max_descriptors_in_all_pools - self.descriptors_in_all_pools;
+        remaining / key.counts.total().max(1)
+    }
+
+    fn destroy_pool(&mut self, device: &ash::Device, key: &BucketKey, pool: Pool) {
+        unsafe { device.destroy_descriptor_pool(pool.raw, None) };
+        self.descriptors_in_all_pools -= key.update_after_bind_descriptors(pool.capacity);
+    }
+}
+
 struct Pool {
     raw: vk::DescriptorPool,
     capacity: u32,
@@ -75,9 +120,15 @@ impl Bucket {
         device: &ash::Device,
         key: &BucketKey,
         capacity_hint: u32,
+        budget: &mut UpdateAfterBindPoolBudget,
     ) -> Result<(usize, &mut Pool), crate::DeviceError> {
+        let max_sets = budget.sets_that_fit(key);
+        if max_sets == 0 {
+            return Err(crate::DeviceError::OutOfMemory);
+        }
         let index = self.pools.len();
-        let pool = create_descriptor_pool(device, key, capacity_hint)?;
+        let pool = create_descriptor_pool(device, key, capacity_hint, max_sets)?;
+        budget.descriptors_in_all_pools += key.update_after_bind_descriptors(pool.capacity);
         self.available_sets += pool.capacity;
         self.pools.push(pool);
         Ok((index, self.pools.last_mut().unwrap()))
@@ -86,8 +137,7 @@ impl Bucket {
 
 pub struct DescriptorAllocator {
     buckets: HashMap<BucketKey, Bucket>,
-    max_update_after_bind_descriptors_in_all_pools: u32,
-    update_after_bind_descriptors_in_all_pools: u32,
+    update_after_bind_pool_budget: UpdateAfterBindPoolBudget,
 }
 
 impl super::BindGroupLayout {
@@ -105,8 +155,10 @@ impl DescriptorAllocator {
     pub fn new(max_update_after_bind_descriptors_in_all_pools: u32) -> Self {
         DescriptorAllocator {
             buckets: HashMap::default(),
-            max_update_after_bind_descriptors_in_all_pools,
-            update_after_bind_descriptors_in_all_pools: 0,
+            update_after_bind_pool_budget: UpdateAfterBindPoolBudget {
+                max_descriptors_in_all_pools: max_update_after_bind_descriptors_in_all_pools,
+                descriptors_in_all_pools: 0,
+            },
         }
     }
 
@@ -122,7 +174,13 @@ impl DescriptorAllocator {
                 let mut bucket = Bucket::default();
                 // Create at least 1 pool upfront instead of doing this when
                 // creating the first bind group.
-                bucket.create_pool(device, vacant_entry.key(), POOL_MIN_SETS)?;
+                let key = vacant_entry.key();
+                bucket.create_pool(
+                    device,
+                    key,
+                    key.min_pool_sets(),
+                    &mut self.update_after_bind_pool_budget,
+                )?;
                 vacant_entry.insert(bucket)
             }
         };
@@ -146,7 +204,8 @@ impl DescriptorAllocator {
                     pool.available, pool.capacity,
                     "pool is not empty, at least one DescriptorSet has not been freed"
                 );
-                unsafe { device.destroy_descriptor_pool(pool.raw, None) };
+                self.update_after_bind_pool_budget
+                    .destroy_pool(device, &key, pool);
             }
         }
     }
@@ -156,17 +215,6 @@ impl DescriptorAllocator {
         device: &ash::Device,
         layout: &super::BindGroupLayout,
     ) -> Result<DescriptorSet, crate::DeviceError> {
-        let update_after_bind = layout.contains_binding_arrays;
-        let total_descriptors = layout.desc_count.total();
-
-        if update_after_bind
-            && self.max_update_after_bind_descriptors_in_all_pools
-                - self.update_after_bind_descriptors_in_all_pools
-                < total_descriptors
-        {
-            return Err(crate::DeviceError::OutOfMemory);
-        }
-
         let key = layout.bucket_key();
         let bucket = self.buckets.get_mut(&key).unwrap();
 
@@ -183,7 +231,12 @@ impl DescriptorAllocator {
             pool
         } else {
             let capacity_hint = bucket.allocated_sets;
-            bucket.create_pool(device, &key, capacity_hint)?
+            bucket.create_pool(
+                device,
+                &key,
+                capacity_hint,
+                &mut self.update_after_bind_pool_budget,
+            )?
         };
 
         let vk_info = vk::DescriptorSetAllocateInfo::default()
@@ -212,9 +265,6 @@ impl DescriptorAllocator {
         pool.available -= 1;
         bucket.available_sets -= 1;
         bucket.allocated_sets += 1;
-        if update_after_bind {
-            self.update_after_bind_descriptors_in_all_pools += total_descriptors;
-        }
 
         Ok(DescriptorSet {
             raw,
@@ -242,9 +292,6 @@ impl DescriptorAllocator {
         pool.available += 1;
         bucket.available_sets += 1;
         bucket.allocated_sets -= 1;
-        if set.bucket_key.update_after_bind {
-            self.update_after_bind_descriptors_in_all_pools -= set.bucket_key.counts.total();
-        }
 
         // Do not immediately destroy empty pools since they might have
         // been recently created.
@@ -256,8 +303,9 @@ impl DescriptorAllocator {
             && bucket.available_sets - pool.capacity > pool.capacity / 4
         {
             let pool = bucket.pools.pop().unwrap();
-            unsafe { device.destroy_descriptor_pool(pool.raw, None) };
             bucket.available_sets -= pool.capacity;
+            self.update_after_bind_pool_budget
+                .destroy_pool(device, &set.bucket_key, pool);
         }
     }
 }
@@ -277,6 +325,7 @@ fn create_descriptor_pool(
     device: &ash::Device,
     key: &BucketKey,
     capacity_hint: u32,
+    max_sets: u32,
 ) -> Result<Pool, crate::DeviceError> {
     let counts = &key.counts;
 
@@ -297,17 +346,12 @@ fn create_descriptor_pool(
         ),
     ];
 
-    // bounded doubling growth strategy
-    let mut capacity = capacity_hint
-        .clamp(POOL_MIN_SETS, POOL_MAX_SETS)
-        .next_power_of_two();
-
-    // Lower capacity to avoid overflowing `count * capacity` calculations
-    // below. The resulting `capacity` might not be a power of 2 but that's
-    // ok.
-    for (_, count) in counts {
-        capacity = (u32::MAX / count.max(1)).min(capacity);
-    }
+    let capacity = pool_capacity(
+        key.min_pool_sets(),
+        capacity_hint,
+        max_sets,
+        counts.iter().map(|&(_, count)| count),
+    );
 
     let pool_sizes = counts
         .into_iter()
@@ -336,4 +380,133 @@ fn create_descriptor_pool(
         capacity,
         available: capacity,
     })
+}
+
+/// Bounded doubling growth from `capacity_hint`, lowered to `max_sets` and so that no
+/// `count * capacity` overflows. The result might not be a power of 2 but that's ok.
+fn pool_capacity(
+    min_sets: u32,
+    capacity_hint: u32,
+    max_sets: u32,
+    descriptor_counts: impl IntoIterator<Item = u32>,
+) -> u32 {
+    let capacity = capacity_hint
+        .clamp(min_sets, POOL_MAX_SETS)
+        .next_power_of_two()
+        .min(max_sets);
+    descriptor_counts
+        .into_iter()
+        .fold(capacity, |capacity, count| {
+            (u32::MAX / count.max(1)).min(capacity)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{
+        pool_capacity, BucketKey, DescriptorCounts, UpdateAfterBindPoolBudget, POOL_MAX_SETS,
+        POOL_MIN_SETS,
+    };
+
+    const INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS: u32 = 1_048_576;
+
+    fn bindless_key() -> BucketKey {
+        BucketKey {
+            counts: DescriptorCounts {
+                sampler: 3 * 2048,
+                sampled_image: 8 * 2048,
+                storage_buffer: 2 * 2048,
+                ..DescriptorCounts::default()
+            },
+            update_after_bind: true,
+        }
+    }
+
+    fn reserve_pool(
+        budget: &mut UpdateAfterBindPoolBudget,
+        key: &BucketKey,
+        capacity_hint: u32,
+    ) -> Option<u32> {
+        let max_sets = budget.sets_that_fit(key);
+        if max_sets == 0 {
+            return None;
+        }
+        let capacity = pool_capacity(
+            key.min_pool_sets(),
+            capacity_hint,
+            max_sets,
+            [
+                key.counts.sampler,
+                key.counts.sampled_image,
+                key.counts.storage_buffer,
+            ],
+        );
+        budget.descriptors_in_all_pools += key.update_after_bind_descriptors(capacity);
+        Some(capacity)
+    }
+
+    #[test]
+    fn update_after_bind_pools_never_hold_more_descriptors_than_the_device_allows() {
+        let key = bindless_key();
+        let mut budget = UpdateAfterBindPoolBudget {
+            max_descriptors_in_all_pools:
+                INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS,
+            descriptors_in_all_pools: 0,
+        };
+        let mut allocated_sets = 0;
+        let mut capacities = Vec::new();
+        while let Some(capacity) = reserve_pool(&mut budget, &key, allocated_sets) {
+            assert!(
+                budget.descriptors_in_all_pools
+                    <= INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS
+            );
+            allocated_sets += capacity;
+            capacities.push(capacity);
+        }
+        let sets_that_fit =
+            INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS / key.counts.total();
+        assert_eq!(allocated_sets, sets_that_fit);
+        assert_eq!(&capacities[..3], &[1, 1, 2]);
+    }
+
+    #[test]
+    fn update_after_bind_pools_fit_what_other_pools_left_of_the_budget() {
+        let key = bindless_key();
+        let budget = UpdateAfterBindPoolBudget {
+            max_descriptors_in_all_pools:
+                INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS,
+            descriptors_in_all_pools: key.update_after_bind_descriptors(4),
+        };
+        let remaining = INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS
+            - key.update_after_bind_descriptors(4);
+        assert_eq!(budget.sets_that_fit(&key), remaining / key.counts.total());
+    }
+
+    #[test]
+    fn pools_without_binding_arrays_keep_their_size_and_ignore_the_budget() {
+        let key = BucketKey {
+            counts: DescriptorCounts {
+                uniform_buffer: 2,
+                sampled_image: 4,
+                ..DescriptorCounts::default()
+            },
+            update_after_bind: false,
+        };
+        let budget = UpdateAfterBindPoolBudget {
+            max_descriptors_in_all_pools: 0,
+            descriptors_in_all_pools: 0,
+        };
+        let max_sets = budget.sets_that_fit(&key);
+        assert_eq!(
+            pool_capacity(key.min_pool_sets(), 0, max_sets, [2, 4]),
+            POOL_MIN_SETS
+        );
+        assert_eq!(
+            pool_capacity(key.min_pool_sets(), 10_000, max_sets, [2, 4]),
+            POOL_MAX_SETS
+        );
+        assert_eq!(key.update_after_bind_descriptors(POOL_MAX_SETS), 0);
+    }
 }
