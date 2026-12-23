@@ -44,6 +44,10 @@ impl CommandBufferTextureMemoryActions {
         self.init_actions.drain(..)
     }
 
+    pub(crate) fn init_action_count(&self) -> usize {
+        self.init_actions.len()
+    }
+
     pub(crate) fn discard(&mut self, discard: TextureSurfaceDiscard) {
         self.discards.push(discard);
     }

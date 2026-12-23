@@ -1344,6 +1344,11 @@ pub struct BindGroup {
     pub(crate) used: BindGroupStates,
     pub(crate) buffer_init_actions: Vec<BufferInitTrackerAction>,
     pub(crate) texture_init_actions: Vec<TextureInitTrackerAction>,
+    /// The textures a render pass may discard, set once all resources were found initialized.
+    ///
+    /// No other memory becomes uninitialized again, so from then on binding the group checks these
+    /// alone.
+    pub(crate) discardable_textures: crate::OnceCellOrLock<Vec<TextureInitTrackerAction>>,
     /// INVARIANT: Sorted by binding index order.
     pub(crate) dynamic_binding_info: Vec<BindGroupDynamicBindingData>,
     /// Actual binding sizes for buffers that don't have `min_binding_size`
@@ -1363,6 +1368,23 @@ impl Drop for BindGroup {
 }
 
 impl BindGroup {
+    pub(crate) fn note_all_resources_are_initialized(&self) {
+        self.discardable_textures.get_or_init(|| {
+            let discardable = |action: &&TextureInitTrackerAction| {
+                action
+                    .texture
+                    .desc
+                    .usage
+                    .contains(wgt::TextureUsages::RENDER_ATTACHMENT)
+            };
+            self.texture_init_actions
+                .iter()
+                .filter(discardable)
+                .cloned()
+                .collect()
+        });
+    }
+
     pub(crate) fn try_raw<'a>(
         &'a self,
         guard: &'a SnatchGuard,

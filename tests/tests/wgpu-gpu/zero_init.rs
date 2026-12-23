@@ -55,6 +55,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DISCARDING_COLOR_TARGET_RESETS_TEXTURE_INIT_STATE_CHECK_VISIBLE_ON_COPY_IN_SAME_ENCODER,
         DISCARDING_DEPTH_TARGET_RESETS_TEXTURE_INIT_STATE_CHECK_VISIBLE_ON_COPY_IN_SAME_ENCODER,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_TEST,
+        DISCARDING_COLOR_TARGET_IS_SEEN_BY_A_BIND_GROUP_USED_BEFORE,
         WRITE_TEXTURE_PLANE0_LEAVES_PLANE1_UNINIT_NV12,
         WRITE_TEXTURE_PLANE0_LEAVES_PLANE1_UNINIT_P010,
         WRITE_TEXTURE_PLANE1_LEAVES_PLANE0_UNINIT_NV12,
@@ -163,6 +164,132 @@ static DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_TEST: GpuTestConfiguration =
 
                 case.assert_buffers_are_zero().await;
             }
+        });
+
+// Checks if a bind group whose texture was found initialized reads zeros once a pass discarded it.
+#[gpu_test]
+static DISCARDING_COLOR_TARGET_IS_SEEN_BY_A_BIND_GROUP_USED_BEFORE: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .downlevel_flags(DownlevelFlags::COMPUTE_SHADERS)
+                .limits(Limits::downlevel_defaults()),
+        )
+        .run_async(|ctx| async move {
+            const TEXEL_SIZE: u64 = 16;
+
+            let texture = ctx.device.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::COPY_DST
+                    | TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            ctx.queue.write_texture(
+                texture.as_image_copy(),
+                &[255; 4],
+                TexelCopyBufferLayout::default(),
+                texture.size(),
+            );
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            let output = ctx.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: TEXEL_SIZE,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let module = ctx.device.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(
+                    "
+                    @group(0) @binding(0) var input: texture_2d<f32>;
+                    @group(0) @binding(1) var<storage, read_write> output: vec4f;
+                    @compute @workgroup_size(1)
+                    fn main() {
+                        output = textureLoad(input, vec2u(), 0);
+                    }
+                    "
+                    .into(),
+                ),
+            });
+            let pipeline = ctx
+                .device
+                .create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            let bind_group = ctx.device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: output.as_entire_binding(),
+                    },
+                ],
+            });
+            let read_the_texel = async || {
+                let readback = ctx.device.create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: TEXEL_SIZE,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = ctx
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, TEXEL_SIZE);
+                ctx.queue.submit([encoder.finish()]);
+                map_and_read(&ctx, &readback).await
+            };
+
+            // The output buffer is initialized by the first read, and nothing is left to initialize
+            // for the second.
+            for _ in 0..2 {
+                assert_eq!(read_the_texel().await, 1f32.to_ne_bytes().repeat(4));
+            }
+
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor::default());
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Load,
+                        store: StoreOp::Discard,
+                    },
+                })],
+                ..Default::default()
+            });
+            ctx.queue.submit([encoder.finish()]);
+
+            assert_eq!(read_the_texel().await, vec![0; TEXEL_SIZE as usize]);
         });
 
 struct DiscardTestCase<'ctx> {

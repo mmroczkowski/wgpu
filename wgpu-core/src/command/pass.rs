@@ -137,6 +137,46 @@ where
     Ok(())
 }
 
+/// Registers what the bind group reads and is not initialized yet.
+///
+/// A bindless material's group reads hundreds of textures, each behind a lock that all threads
+/// finishing encoders share, and is bound again for almost every draw, so once nothing was left to
+/// register only what may become uninitialized again is checked.
+fn register_init_actions(
+    base: &mut EncodingState,
+    pending_discard_init_fixups: &mut SurfacesInDiscardState,
+    bind_group: &BindGroup,
+) {
+    if let Some(discardable_textures) = bind_group.discardable_textures.get() {
+        for action in discardable_textures {
+            pending_discard_init_fixups
+                .extend(base.texture_memory_actions.register_init_action(action));
+        }
+        return;
+    }
+
+    let buffer_actions_before = base.buffer_memory_init_actions.len();
+    base.buffer_memory_init_actions
+        .extend(bind_group.buffer_init_actions.iter().filter_map(|action| {
+            action
+                .buffer
+                .initialization_status
+                .read()
+                .check_action(action)
+        }));
+    let texture_actions_before = base.texture_memory_actions.init_action_count();
+    for action in bind_group.texture_init_actions.iter() {
+        pending_discard_init_fixups
+            .extend(base.texture_memory_actions.register_init_action(action));
+    }
+
+    if base.buffer_memory_init_actions.len() == buffer_actions_before
+        && base.texture_memory_actions.init_action_count() == texture_actions_before
+    {
+        bind_group.note_all_resources_are_initialized();
+    }
+}
+
 /// Implementation of `flush_bindings` for both compute and render passes.
 ///
 /// See the compute pass version of `State::flush_bindings` for an explanation
@@ -147,23 +187,11 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {
-        state.base.buffer_memory_init_actions.extend(
-            bind_group.buffer_init_actions.iter().filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
+        register_init_actions(
+            &mut state.base,
+            &mut state.pending_discard_init_fixups,
+            bind_group,
         );
-        for action in bind_group.texture_init_actions.iter() {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action),
-            );
-        }
 
         let used_resource = bind_group
             .used

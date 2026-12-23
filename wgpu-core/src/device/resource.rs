@@ -3622,6 +3622,7 @@ impl Device {
             used,
             buffer_init_actions,
             texture_init_actions,
+            discardable_textures: OnceCellOrLock::new(),
             dynamic_binding_info,
             late_buffer_binding_infos,
         };
