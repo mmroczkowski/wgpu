@@ -8,9 +8,9 @@ use crate::command::{
 };
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::pipeline::LateSizedBufferGroup;
-use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet};
-use crate::track::{ResourceUsageCompatibilityError, UsageScope};
-use crate::{api_log, binding_model};
+use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet, Trackable};
+use crate::track::{ResourceUsageCompatibilityError, TrackerIndex, UsageScope};
+use crate::{api_log, binding_model, FastHashSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
@@ -49,6 +49,10 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
     pub(crate) pending_discard_init_fixups: SurfacesInDiscardState,
 
     pub(crate) scope: UsageScope<'scope>,
+
+    /// Render passes alone keep one scope to their end, so only they need not merge a bind group
+    /// into it again.
+    pub(crate) merged_bind_groups: FastHashSet<TrackerIndex>,
 
     pub(crate) binder: Binder,
 
@@ -108,7 +112,7 @@ where
 
         bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
 
-        if merge_bind_groups {
+        if merge_bind_groups && state.merged_bind_groups.insert(bind_group.tracker_index()) {
             // Merge the bind group's resources into the tracker. We only do this
             // for render passes. For compute passes it is done per dispatch in
             // [`flush_bindings`].

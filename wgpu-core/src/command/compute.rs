@@ -700,6 +700,7 @@ pub(super) fn encode_compute_pass(
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),
+            merged_bind_groups: Default::default(),
             string_offset: 0,
         },
         active_query: None,
