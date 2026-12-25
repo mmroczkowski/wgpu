@@ -498,11 +498,15 @@ fn pool_capacity(
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use alloc::{boxed::Box, vec::Vec};
+    use core::{cell::RefCell, ffi::c_void, ptr};
+
+    use ash::vk::{self, Handle as _};
+    use hashbrown::{HashMap, HashSet};
 
     use super::{
-        pool_capacity, BucketKey, DescriptorCounts, UpdateAfterBindPoolBudget, POOL_MAX_SETS,
-        POOL_MIN_SETS,
+        super::BindGroupLayout, pool_capacity, BucketKey, DescriptorAllocator, DescriptorCounts,
+        UpdateAfterBindPoolBudget, POOL_MAX_SETS, POOL_MIN_SETS,
     };
 
     const INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS: u32 = 1_048_576;
@@ -603,5 +607,204 @@ mod tests {
             POOL_MAX_SETS
         );
         assert_eq!(key.update_after_bind_descriptors(POOL_MAX_SETS), 0);
+    }
+
+    /// A driver that, like Mali's, refuses a pool after a number of allocations until the pool is
+    /// reset, however many of its sets were freed.
+    #[derive(Default)]
+    struct FragmentingDriver {
+        allocations_until_refusal: u32,
+        last_handle: u64,
+        pools: HashMap<vk::DescriptorPool, FragmentingPool>,
+        resets: u32,
+    }
+
+    #[derive(Default)]
+    struct FragmentingPool {
+        allocations_since_reset: u32,
+        live_sets: HashSet<vk::DescriptorSet>,
+    }
+
+    std::thread_local! {
+        static DRIVER: RefCell<FragmentingDriver> = RefCell::default();
+    }
+
+    fn with_driver<T>(action: impl FnOnce(&mut FragmentingDriver) -> T) -> T {
+        DRIVER.with_borrow_mut(action)
+    }
+
+    unsafe extern "system" fn create_pool(
+        _: vk::Device,
+        info: *const vk::DescriptorPoolCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks<'_>,
+        pool: *mut vk::DescriptorPool,
+    ) -> vk::Result {
+        if unsafe { (*info).pool_size_count } == 0 {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        with_driver(|driver| {
+            driver.last_handle += 1;
+            let created = vk::DescriptorPool::from_raw(driver.last_handle);
+            driver.pools.insert(created, FragmentingPool::default());
+            unsafe { pool.write(created) };
+        });
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn destroy_pool(
+        _: vk::Device,
+        pool: vk::DescriptorPool,
+        _: *const vk::AllocationCallbacks<'_>,
+    ) {
+        with_driver(|driver| driver.pools.remove(&pool));
+    }
+
+    unsafe extern "system" fn reset_pool(
+        _: vk::Device,
+        pool: vk::DescriptorPool,
+        _: vk::DescriptorPoolResetFlags,
+    ) -> vk::Result {
+        with_driver(|driver| {
+            driver.resets += 1;
+            driver.pools.insert(pool, FragmentingPool::default());
+        });
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn allocate_sets(
+        _: vk::Device,
+        info: *const vk::DescriptorSetAllocateInfo<'_>,
+        sets: *mut vk::DescriptorSet,
+    ) -> vk::Result {
+        with_driver(|driver| {
+            let pool = driver
+                .pools
+                .get_mut(unsafe { &(*info).descriptor_pool })
+                .unwrap();
+            if pool.allocations_since_reset == driver.allocations_until_refusal {
+                return vk::Result::ERROR_FRAGMENTED_POOL;
+            }
+            pool.allocations_since_reset += 1;
+            driver.last_handle += 1;
+            let set = vk::DescriptorSet::from_raw(driver.last_handle);
+            pool.live_sets.insert(set);
+            unsafe { sets.write(set) };
+            vk::Result::SUCCESS
+        })
+    }
+
+    unsafe extern "system" fn free_sets(
+        _: vk::Device,
+        pool: vk::DescriptorPool,
+        _: u32,
+        sets: *const vk::DescriptorSet,
+    ) -> vk::Result {
+        let was_live = with_driver(|driver| {
+            let pool = driver.pools.get_mut(&pool).unwrap();
+            pool.live_sets.remove(unsafe { &*sets })
+        });
+        if was_live {
+            vk::Result::SUCCESS
+        } else {
+            vk::Result::ERROR_UNKNOWN
+        }
+    }
+
+    fn device_refusing_pools_after(allocations_until_refusal: u32) -> ash::Device {
+        with_driver(|driver| {
+            *driver = FragmentingDriver {
+                allocations_until_refusal,
+                ..FragmentingDriver::default()
+            }
+        });
+        let load = |name: &core::ffi::CStr| -> *const c_void {
+            match name.to_bytes() {
+                b"vkCreateDescriptorPool" => create_pool as *const c_void,
+                b"vkDestroyDescriptorPool" => destroy_pool as *const c_void,
+                b"vkResetDescriptorPool" => reset_pool as *const c_void,
+                b"vkAllocateDescriptorSets" => allocate_sets as *const c_void,
+                b"vkFreeDescriptorSets" => free_sets as *const c_void,
+                _ => ptr::null(),
+            }
+        };
+        unsafe { ash::Device::load_with(load, vk::Device::from_raw(1)) }
+    }
+
+    fn layout(counts: DescriptorCounts, contains_binding_arrays: bool) -> BindGroupLayout {
+        BindGroupLayout {
+            raw: vk::DescriptorSetLayout::from_raw(1),
+            desc_count: counts,
+            entries: Box::default(),
+            binding_map: Vec::new(),
+            contains_binding_arrays,
+        }
+    }
+
+    #[test]
+    fn sets_are_allocated_past_pools_the_driver_calls_fragmented() {
+        for binding_arrays in [false, true] {
+            let device = device_refusing_pools_after(3);
+            let layout = layout(bindless_key().counts, binding_arrays);
+            let mut allocator = DescriptorAllocator::new(
+                INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS,
+            );
+            allocator.register_layout(&device, &layout).unwrap();
+            for _ in 0..4 {
+                let sets = (0..8)
+                    .map(|_| unsafe { allocator.alloc(&device, &layout) }.unwrap())
+                    .collect::<Vec<_>>();
+                let live_sets = with_driver(|driver| {
+                    let pools = driver.pools.values();
+                    pools.map(|pool| pool.live_sets.len()).sum::<usize>()
+                });
+                assert_eq!(live_sets, sets.len());
+                for set in sets {
+                    unsafe { allocator.free(&device, set) };
+                }
+            }
+            assert!(with_driver(|driver| driver.resets) > 0);
+            allocator.unregister_layout(&device, &layout);
+            assert!(with_driver(|driver| driver.pools.is_empty()));
+            assert_eq!(
+                allocator
+                    .update_after_bind_pool_budget
+                    .descriptors_in_all_pools,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn a_driver_refusing_even_a_fresh_pool_is_out_of_memory() {
+        let device = device_refusing_pools_after(0);
+        let layout = layout(bindless_key().counts, true);
+        let mut allocator =
+            DescriptorAllocator::new(INTEL_WINDOWS_MAX_UPDATE_AFTER_BIND_DESCRIPTORS_IN_ALL_POOLS);
+        allocator.register_layout(&device, &layout).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                unsafe { allocator.alloc(&device, &layout) },
+                Err(crate::DeviceError::OutOfMemory)
+            ));
+            assert_eq!(with_driver(|driver| driver.pools.len()), 1);
+        }
+        allocator.unregister_layout(&device, &layout);
+        assert_eq!(
+            allocator
+                .update_after_bind_pool_budget
+                .descriptors_in_all_pools,
+            0
+        );
+    }
+
+    #[test]
+    fn a_layout_without_descriptors_gets_a_pool_older_drivers_accept() {
+        let device = device_refusing_pools_after(u32::MAX);
+        let layout = layout(DescriptorCounts::default(), false);
+        let mut allocator = DescriptorAllocator::new(0);
+        allocator.register_layout(&device, &layout).unwrap();
+        let set = unsafe { allocator.alloc(&device, &layout) }.unwrap();
+        unsafe { allocator.free(&device, set) };
+        allocator.unregister_layout(&device, &layout);
     }
 }
